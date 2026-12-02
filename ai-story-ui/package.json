@@ -1,0 +1,8 @@
+{
+  "name": "ai-story-ui",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "node-llama-cpp": "^3.0.0"
+  }
+}

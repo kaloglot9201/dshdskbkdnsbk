@@ -1,0 +1,1 @@
+Положи сюда файл модели, например NemoMix-Unleashed-12B-Q4_K_M.gguf

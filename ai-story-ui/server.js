@@ -1,0 +1,370 @@
+const http = require("http");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const PORT = process.env.PORT || 3000;
+const HOST = "0.0.0.0";
+const DATA = path.join(__dirname, "data");
+const SAVE = path.join(DATA, "save.json");
+const MODELS = path.join(__dirname, "models");
+fs.mkdirSync(DATA, { recursive: true });
+fs.mkdirSync(MODELS, { recursive: true });
+
+let L = { key: "", llama: null, model: null, context: null };
+
+async function ensureLocal(p) {
+  const key = [p.localModel, p.ctx, p.gpuLayers].join("|");
+  if (L.key === key && L.context) return;
+  let lib;
+  try {
+    lib = await import("node-llama-cpp");
+  } catch (e) {
+    throw new Error("Не установлена библиотека node-llama-cpp. Закрой окно и запусти start.bat заново (нужен интернет).");
+  }
+  const file = path.join(MODELS, path.basename(p.localModel || ""));
+  if (!p.localModel || !fs.existsSync(file))
+    throw new Error("Файл модели не найден в папке models. Выбери модель в меню (Подключение).");
+  if (L.context) { try { await L.context.dispose(); } catch (e) {} }
+  if (L.model) { try { await L.model.dispose(); } catch (e) {} }
+  L = { key: "", llama: L.llama, model: null, context: null };
+  if (!L.llama) L.llama = await lib.getLlama();
+  const want = parseInt(p.ctx) || 8192;
+  const opts = { modelPath: file, defaultContextFlashAttention: true };
+  const g = parseInt(p.gpuLayers);
+  opts.gpuLayers = !isNaN(g) ? g : { fitContext: { contextSize: want } };
+  L.model = await L.llama.loadModel(opts);
+
+  let size = want, ctx = null, fa = true;
+  while (size >= 1024 && !ctx) {
+    try {
+      ctx = await L.model.createContext({ contextSize: size, flashAttention: fa });
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      const mem = /VRAM|memory/i.test(msg) || (e && e.name === "InsufficientMemoryError");
+      if (mem) size = Math.floor((size * 0.8) / 256) * 256;
+      else if (fa) fa = false;
+      else throw e;
+    }
+  }
+  if (!ctx)
+    throw new Error("Не хватает видеопамяти даже для контекста 1024. Закрой программы, которые используют видеокарту, или впиши в настройках меньшее число слоёв на видеокарте (например 20).");
+  L.context = ctx;
+  L.ctxActual = size;
+  L.ctxWanted = want;
+  L.lib = lib;
+  L.key = key;
+}
+
+async function generateLocal(p, res, signal) {
+  await ensureLocal(p);
+  const sys = (p.messages[0] && p.messages[0].content) || "";
+  const user = p.messages[p.messages.length - 1].content;
+  const seq = L.context.getSequence();
+  const session = new L.lib.LlamaChatSession({ contextSequence: seq, systemPrompt: sys });
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  res.write("data: " + JSON.stringify({ info: { contextSize: L.ctxActual, requested: L.ctxWanted, gpuLayers: L.model && L.model.gpuLayers } }) + "\n\n");
+  try {
+    await session.prompt(user, {
+      maxTokens: p.max_tokens,
+      temperature: p.temperature,
+      ...(p.top_p ? { topP: p.top_p } : {}),
+      signal,
+      stopOnAbortSignal: true,
+      onTextChunk(chunk) {
+        res.write("data: " + JSON.stringify({ choices: [{ delta: { content: chunk } }] }) + "\n\n");
+      },
+    });
+  } finally {
+    try { session.dispose && session.dispose(); } catch (e) {}
+    try { seq.dispose && seq.dispose(); } catch (e) {}
+  }
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+const readBody = (req) =>
+  new Promise((resolve) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => resolve(b));
+  });
+
+const clean = (u) => String(u || "").trim().replace(/\/+$/, "");
+const headers = (key) => {
+  const h = { "Content-Type": "application/json" };
+  if (key) h.Authorization = "Bearer " + key;
+  return h;
+};
+
+const COVERS = path.join(__dirname, "covers");
+fs.mkdirSync(COVERS, { recursive: true });
+const MIME = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+const SETTINGS = path.join(DATA, "settings.json");
+const KINDS = { scenarios: path.join(DATA, "scenarios"), sessions: path.join(DATA, "sessions") };
+Object.values(KINDS).forEach((d) => fs.mkdirSync(d, { recursive: true }));
+const idOk = (s) => /^[A-Za-z0-9_-]{1,64}$/.test(s || "");
+const writeAtomic = (file, text) => {
+  fs.writeFileSync(file + ".tmp", text);
+  fs.renameSync(file + ".tmp", file);
+};
+const readJson = (file, def) => {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { return def; }
+};
+
+function summarize(kind) {
+  const dir = KINDS[kind];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => {
+      const d = readJson(path.join(dir, f), null);
+      if (!d) return null;
+      const id = f.slice(0, -5);
+      if (kind === "sessions") {
+        const ents = d.entries || [];
+        const lastAi = [...ents].reverse().find((e) => e.t === "ai");
+        return { id, name: d.name || "Без названия", scenarioName: d.scenarioName || "", updated: d.updated || 0, cover: d.cover || "", count: ents.length, preview: lastAi ? String(lastAi.text).slice(0, 160) : "" };
+      }
+      return { id, name: d.name || "Без названия", cover: d.cover || "", desc: d.desc || "", updated: d.updated || 0, cards: (d.cards || []).length };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.updated - a.updated);
+}
+
+const MODS = path.join(__dirname, "mods");
+fs.mkdirSync(MODS, { recursive: true });
+const modIdOk = (s) => /^[a-z0-9_-]{1,40}$/.test(s || "");
+const modFileOk = (s) => /^[\w.-]{1,60}\.(js|css|json|svg|txt|md)$/i.test(s || "");
+const MODMIME = { js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", json: "application/json", svg: "image/svg+xml", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8" };
+function listMods() {
+  return fs
+    .readdirSync(MODS, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith("_") && modIdOk(d.name))
+    .map((d) => {
+      const m = readJson(path.join(MODS, d.name, "manifest.json"), null);
+      if (!m) return null;
+      return { id: d.name, name: m.name || d.name, version: m.version || "", author: m.author || "", description: m.description || "", permissions: Array.isArray(m.permissions) ? m.permissions : [], js: m.js || "index.js", css: m.css || "" };
+    })
+    .filter(Boolean);
+}
+
+(function migrate() {
+  if (!fs.existsSync(SAVE) || fs.existsSync(SETTINGS) || fs.readdirSync(KINDS.sessions).length) return;
+  const d = readJson(SAVE, null);
+  if (!d) return;
+  writeAtomic(SETTINGS, JSON.stringify({ cfg: d.cfg, ui: d.ui, gen: d.gen }));
+  const id = "s" + Date.now().toString(36);
+  writeAtomic(
+    path.join(KINDS.sessions, id + ".json"),
+    JSON.stringify({ id, name: "Моя история", scenarioName: "", created: Date.now(), updated: Date.now(), entries: d.entries || [], cards: d.cards || [], sys: d.sys, persona: d.persona, note: d.note, noteDepth: d.noteDepth })
+  );
+  fs.renameSync(SAVE, SAVE + ".bak");
+  console.log("Старое сохранение перенесено в сессию «Моя история».");
+})();
+
+http
+  .createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, "http://localhost");
+
+      if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        return res.end(fs.readFileSync(path.join(__dirname, "index.html")));
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/load") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(fs.existsSync(SAVE) ? fs.readFileSync(SAVE) : "{}");
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/save") {
+        const body = await readBody(req);
+        JSON.parse(body);
+        fs.writeFileSync(SAVE + ".tmp", body);
+        fs.renameSync(SAVE + ".tmp", SAVE);
+        res.writeHead(200);
+        return res.end("ok");
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/mods") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify(listMods()));
+      }
+
+      const mm = url.pathname.match(/^\/mods\/([a-z0-9_-]{1,40})\/([\w.-]+)$/);
+      if (req.method === "GET" && mm) {
+        const ext = (mm[2].split(".").pop() || "").toLowerCase();
+        const file = path.join(MODS, mm[1], mm[2]);
+        if (!MODMIME[ext] || !fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
+        res.writeHead(200, { "Content-Type": MODMIME[ext], "Cache-Control": "no-cache" });
+        return res.end(fs.readFileSync(file));
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/mods/install") {
+        const bad = (msg) => { res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }); return res.end(msg); };
+        const { files } = JSON.parse(await readBody(req));
+        if (!Array.isArray(files) || !files.length || files.length > 20) return bad("Нужно от 1 до 20 файлов");
+        const byName = {};
+        for (const f of files) {
+          if (!f || !modFileOk(f.name) || typeof f.content !== "string" || f.content.length > 2000000) return bad("Недопустимый файл: " + (f && f.name));
+          byName[f.name] = f.content;
+        }
+        let manifest = null;
+        if (byName["manifest.json"]) manifest = JSON.parse(byName["manifest.json"]);
+        else {
+          const js = files.find((f) => /\.js$/i.test(f.name));
+          const m = js && js.content.match(/^\s*\/\*MOD\s*([\s\S]*?)\*\//);
+          if (m) { manifest = JSON.parse(m[1]); manifest.js = js.name; }
+        }
+        if (!manifest || !modIdOk(manifest.id)) return bad("Нужен manifest.json с полем id (a-z, 0-9, дефис и подчёркивание) или комментарий /*MOD {...} */ в начале .js файла");
+        manifest.js = manifest.js || "index.js";
+        if (!byName[manifest.js]) return bad("В наборе нет файла " + manifest.js);
+        const dir = path.join(MODS, manifest.id);
+        fs.mkdirSync(dir, { recursive: true });
+        for (const n in byName) if (n !== "manifest.json") fs.writeFileSync(path.join(dir, n), byName[n]);
+        fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest, null, 2));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ id: manifest.id, name: manifest.name || manifest.id }));
+      }
+
+      const dm = url.pathname.match(/^\/api\/mods\/([a-z0-9_-]{1,40})$/);
+      if (req.method === "DELETE" && dm) {
+        fs.rmSync(path.join(MODS, dm[1]), { recursive: true, force: true });
+        res.writeHead(200);
+        return res.end("ok");
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/covers") {
+        const list = fs.readdirSync(COVERS).filter((f) => /\.(jpe?g|png|webp)$/i.test(f)).sort();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify(list));
+      }
+
+      const cm = url.pathname.match(/^\/covers\/([\w.-]+\.(jpe?g|png|webp))$/i);
+      if (req.method === "GET" && cm) {
+        const file = path.join(COVERS, cm[1]);
+        if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
+        res.writeHead(200, { "Content-Type": MIME[cm[2].toLowerCase()], "Cache-Control": "max-age=3600" });
+        return res.end(fs.readFileSync(file));
+      }
+
+      if (url.pathname === "/api/settings") {
+        if (req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify(readJson(SETTINGS, {})));
+        }
+        if (req.method === "POST") {
+          const b = await readBody(req);
+          JSON.parse(b);
+          writeAtomic(SETTINGS, b);
+          res.writeHead(200);
+          return res.end("ok");
+        }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/store/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ scenarios: summarize("scenarios"), sessions: summarize("sessions") }));
+      }
+
+      const sm = url.pathname.match(/^\/api\/store\/(scenarios|sessions)\/([^/]+)$/);
+      if (sm) {
+        const kind = sm[1], id = sm[2];
+        if (!idOk(id)) { res.writeHead(400); return res.end("bad id"); }
+        const file = path.join(KINDS[kind], id + ".json");
+        if (req.method === "GET") {
+          if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(fs.readFileSync(file));
+        }
+        if (req.method === "POST") {
+          const b = await readBody(req);
+          JSON.parse(b);
+          writeAtomic(file, b);
+          res.writeHead(200);
+          return res.end("ok");
+        }
+        if (req.method === "DELETE") {
+          if (fs.existsSync(file)) fs.unlinkSync(file);
+          res.writeHead(200);
+          return res.end("ok");
+        }
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/local/models") {
+        const list = fs.readdirSync(MODELS).filter((f) => /\.gguf$/i.test(f));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify(list));
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/models") {
+        const { base, key } = JSON.parse(await readBody(req));
+        const r = await fetch(clean(base) + "/models", { headers: headers(key) });
+        res.writeHead(r.status, { "Content-Type": "application/json" });
+        return res.end(await r.text());
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/generate") {
+        const p = JSON.parse(await readBody(req));
+        const ac = new AbortController();
+        res.on("close", () => ac.abort());
+
+        if (p.mode === "local") {
+          try {
+            return await generateLocal(p, res, ac.signal);
+          } catch (e) {
+            if (!res.headersSent) {
+              res.writeHead(500, { "Content-Type": "text/plain" });
+              return res.end(String(e && e.message ? e.message : e));
+            }
+            res.write("data: " + JSON.stringify({ choices: [{ delta: { content: "\n[Ошибка] " + e.message } }] }) + "\n\n");
+            return res.end();
+          }
+        }
+
+        const r = await fetch(clean(p.base) + "/chat/completions", {
+          method: "POST",
+          headers: headers(p.key),
+          signal: ac.signal,
+          body: JSON.stringify({
+            model: p.model || undefined,
+            messages: p.messages,
+            max_tokens: p.max_tokens,
+            temperature: p.temperature,
+            top_p: p.top_p,
+            stream: true,
+          }),
+        });
+
+        if (!r.ok) {
+          res.writeHead(r.status, { "Content-Type": "text/plain" });
+          return res.end(await r.text());
+        }
+
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        for await (const chunk of r.body) res.write(chunk);
+        return res.end();
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    } catch (e) {
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
+      res.end(String(e && e.message ? e.message : e));
+    }
+  })
+  .listen(PORT, HOST, () => {
+    console.log("");
+    console.log("На этом компьютере:  http://localhost:" + PORT);
+    const nets = os.networkInterfaces();
+    for (const name in nets)
+      for (const n of nets[name])
+        if (n.family === "IPv4" && !n.internal)
+          console.log("С телефона (Wi-Fi):  http://" + n.address + ":" + PORT);
+    console.log("");
+    console.log("Окно не закрывай, пока играешь.");
+  });

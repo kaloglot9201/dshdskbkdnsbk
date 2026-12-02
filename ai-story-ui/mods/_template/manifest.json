@@ -1,0 +1,12 @@
+{
+  "id": "my-mod",
+  "name": "Мой мод",
+  "version": "1.0.0",
+  "author": "ты",
+  "description": "Что делает мод",
+  "permissions": [
+    "ui"
+  ],
+  "js": "index.js",
+  "css": "style.css"
+}

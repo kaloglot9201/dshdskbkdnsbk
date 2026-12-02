@@ -1,0 +1,12 @@
+{
+  "id": "turn-counter",
+  "name": "Счётчик ходов",
+  "version": "1.0.0",
+  "author": "example",
+  "description": "Показывает номер хода сверху по центру.",
+  "permissions": [
+    "ui",
+    "events"
+  ],
+  "js": "index.js"
+}

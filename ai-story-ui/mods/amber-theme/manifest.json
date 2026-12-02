@@ -1,0 +1,11 @@
+{
+  "id": "amber-theme",
+  "name": "Янтарная тема",
+  "version": "1.0.0",
+  "author": "example",
+  "description": "Меняет цвета интерфейса на тёплые янтарные. Пример оформления.",
+  "permissions": [
+    "style"
+  ],
+  "js": "index.js"
+}
