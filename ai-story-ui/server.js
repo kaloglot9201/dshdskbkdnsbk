@@ -12,6 +12,8 @@ fs.mkdirSync(DATA, { recursive: true });
 fs.mkdirSync(MODELS, { recursive: true });
 
 let L = { key: "", llama: null, model: null, context: null };
+/* С1 — мьютекс-замок на generateLocal */
+let localBusy = false;
 
 async function ensureLocal(p) {
   const key = [p.localModel, p.ctx, p.gpuLayers].join("|");
@@ -56,7 +58,22 @@ async function ensureLocal(p) {
   L.key = key;
 }
 
+/* С1 — обёртка с замком; при занятом замке — 429 */
 async function generateLocal(p, res, signal) {
+  if (localBusy) {
+    res.writeHead(429, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("Идёт другая генерация, подожди.");
+  }
+  localBusy = true;
+  try {
+    return await generateLocalInner(p, res, signal);
+  } finally {
+    localBusy = false;
+  }
+}
+
+/* С1 — старая generateLocal целиком, без изменений внутри */
+async function generateLocalInner(p, res, signal) {
   await ensureLocal(p);
   const sys = (p.messages[0] && p.messages[0].content) || "";
   const user = p.messages[p.messages.length - 1].content;
@@ -137,6 +154,7 @@ fs.mkdirSync(MODS, { recursive: true });
 const modIdOk = (s) => /^[a-z0-9_-]{1,40}$/.test(s || "");
 const modFileOk = (s) => /^[\w.-]{1,60}\.(js|css|json|svg|txt|md)$/i.test(s || "");
 const MODMIME = { js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", json: "application/json", svg: "image/svg+xml", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8" };
+
 function listMods() {
   return fs
     .readdirSync(MODS, { withFileTypes: true })
@@ -144,7 +162,7 @@ function listMods() {
     .map((d) => {
       const m = readJson(path.join(MODS, d.name, "manifest.json"), null);
       if (!m) return null;
-      return { id: d.name, name: m.name || d.name, version: m.version || "", author: m.author || "", description: m.description || "", permissions: Array.isArray(m.permissions) ? m.permissions : [], js: m.js || "index.js", css: m.css || "" };
+      return { id: d.name, name: m.name || d.name, version: m.version || "", author: m.author || "", description: m.description || "", permissions: Array.isArray(m.permissions) ? m.permissions : [], js: m.js || "index.js", css: m.css || "", sandbox: !!m.sandbox };
     })
     .filter(Boolean);
 }
@@ -171,6 +189,28 @@ http
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         return res.end(fs.readFileSync(path.join(__dirname, "index.html")));
+      }
+
+      const staticMatch = url.pathname.match(/^\/(css|js|assets)\/([\w.-]+)$/);
+      if (req.method === "GET" && staticMatch) {
+        const dir = staticMatch[1];
+        const file = staticMatch[2];
+        const filePath = path.join(__dirname, dir, file);
+        const ext = path.extname(file).slice(1).toLowerCase();
+        const mime = {
+          css: "text/css; charset=utf-8",
+          js: "text/javascript; charset=utf-8",
+          png: "image/png",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          svg: "image/svg+xml",
+          ico: "image/x-icon",
+          woff2: "font/woff2"
+        };
+        if (mime[ext] && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          res.writeHead(200, { "Content-Type": mime[ext] });
+          return res.end(fs.readFileSync(filePath));
+        }
       }
 
       if (req.method === "GET" && url.pathname === "/api/load") {
@@ -201,6 +241,7 @@ http
         return res.end(fs.readFileSync(file));
       }
 
+
       if (req.method === "POST" && url.pathname === "/api/mods/install") {
         const bad = (msg) => { res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }); return res.end(msg); };
         const { files } = JSON.parse(await readBody(req));
@@ -211,13 +252,18 @@ http
           byName[f.name] = f.content;
         }
         let manifest = null;
-        if (byName["manifest.json"]) manifest = JSON.parse(byName["manifest.json"]);
-        else {
-          const js = files.find((f) => /\.js$/i.test(f.name));
-          const m = js && js.content.match(/^\s*\/\*MOD\s*([\s\S]*?)\*\//);
-          if (m) { manifest = JSON.parse(m[1]); manifest.js = js.name; }
+        if (byName["manifest.json"]) {
+          try { manifest = JSON.parse(byName["manifest.json"]); }
+          catch (e) { return bad("manifest.json не парсится: " + e.message); }
+        } else {
+          const js = files.find((f) => f.name.toLowerCase().endsWith(".js"));
+          const m = js && js.content.match(new RegExp("^\\s*\\x2f\\*MOD\\s*([\\s\\S]*?)\\*\\x2f"));
+          if (m) {
+            try { manifest = JSON.parse(m[1]); manifest.js = js.name; }
+            catch (e) { return bad("Комментарий MOD не парсится: " + e.message); }
+          }
         }
-        if (!manifest || !modIdOk(manifest.id)) return bad("Нужен manifest.json с полем id (a-z, 0-9, дефис и подчёркивание) или комментарий /*MOD {...} */ в начале .js файла");
+        if (!manifest || !modIdOk(manifest.id)) return bad("Нужен manifest.json с полем id или комментарий MOD в начале .js файла");
         manifest.js = manifest.js || "index.js";
         if (!byName[manifest.js]) return bad("В наборе нет файла " + manifest.js);
         const dir = path.join(MODS, manifest.id);
@@ -228,11 +274,13 @@ http
         return res.end(JSON.stringify({ id: manifest.id, name: manifest.name || manifest.id }));
       }
 
-      const dm = url.pathname.match(/^\/api\/mods\/([a-z0-9_-]{1,40})$/);
-      if (req.method === "DELETE" && dm) {
-        fs.rmSync(path.join(MODS, dm[1]), { recursive: true, force: true });
-        res.writeHead(200);
-        return res.end("ok");
+      if (req.method === "DELETE" && url.pathname.startsWith("/api/mods/")) {
+        const modId = url.pathname.slice("/api/mods/".length);
+        if (modIdOk(modId)) {
+          fs.rmSync(path.join(MODS, modId), { recursive: true, force: true });
+          res.writeHead(200);
+          return res.end("ok");
+        }
       }
 
       if (req.method === "GET" && url.pathname === "/api/covers") {
@@ -241,12 +289,15 @@ http
         return res.end(JSON.stringify(list));
       }
 
-      const cm = url.pathname.match(/^\/covers\/([\w.-]+\.(jpe?g|png|webp))$/i);
-      if (req.method === "GET" && cm) {
-        const file = path.join(COVERS, cm[1]);
-        if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
-        res.writeHead(200, { "Content-Type": MIME[cm[2].toLowerCase()], "Cache-Control": "max-age=3600" });
-        return res.end(fs.readFileSync(file));
+      if (req.method === "GET" && url.pathname.startsWith("/covers/")) {
+        const coverName = url.pathname.slice("/covers/".length);
+        const extMatch = coverName.match(/^[\w.-]+\.(jpe?g|png|webp)$/i);
+        if (extMatch) {
+          const file = path.join(COVERS, coverName);
+          if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
+          res.writeHead(200, { "Content-Type": MIME[extMatch[1].toLowerCase()], "Cache-Control": "max-age=3600" });
+          return res.end(fs.readFileSync(file));
+        }
       }
 
       if (url.pathname === "/api/settings") {
@@ -268,32 +319,34 @@ http
         return res.end(JSON.stringify({ scenarios: summarize("scenarios"), sessions: summarize("sessions") }));
       }
 
-      const sm = url.pathname.match(/^\/api\/store\/(scenarios|sessions)\/([^/]+)$/);
-      if (sm) {
-        const kind = sm[1], id = sm[2];
-        if (!idOk(id)) { res.writeHead(400); return res.end("bad id"); }
-        const file = path.join(KINDS[kind], id + ".json");
-        if (req.method === "GET") {
-          if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
-          res.writeHead(200, { "Content-Type": "application/json" });
-          return res.end(fs.readFileSync(file));
-        }
-        if (req.method === "POST") {
-          const b = await readBody(req);
-          JSON.parse(b);
-          writeAtomic(file, b);
-          res.writeHead(200);
-          return res.end("ok");
-        }
-        if (req.method === "DELETE") {
-          if (fs.existsSync(file)) fs.unlinkSync(file);
-          res.writeHead(200);
-          return res.end("ok");
+      if (url.pathname.startsWith("/api/store/")) {
+        const parts = url.pathname.slice("/api/store/".length).split("/");
+        if (parts.length === 2 && (parts[0] === "scenarios" || parts[0] === "sessions")) {
+          const kind = parts[0], id = parts[1];
+          if (!idOk(id)) { res.writeHead(400); return res.end("bad id"); }
+          const file = path.join(KINDS[kind], id + ".json");
+          if (req.method === "GET") {
+            if (!fs.existsSync(file)) { res.writeHead(404); return res.end("not found"); }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(fs.readFileSync(file));
+          }
+          if (req.method === "POST") {
+            const b = await readBody(req);
+            JSON.parse(b);
+            writeAtomic(file, b);
+            res.writeHead(200);
+            return res.end("ok");
+          }
+          if (req.method === "DELETE") {
+            if (fs.existsSync(file)) fs.unlinkSync(file);
+            res.writeHead(200);
+            return res.end("ok");
+          }
         }
       }
 
       if (req.method === "GET" && url.pathname === "/api/local/models") {
-        const list = fs.readdirSync(MODELS).filter((f) => /\.gguf$/i.test(f));
+        const list = fs.readdirSync(MODELS).filter((f) => f.toLowerCase().endsWith(".gguf"));
         res.writeHead(200, { "Content-Type": "application/json" });
         return res.end(JSON.stringify(list));
       }
@@ -307,8 +360,13 @@ http
 
       if (req.method === "POST" && url.pathname === "/api/generate") {
         const p = JSON.parse(await readBody(req));
+        if (!Array.isArray(p.messages) || !p.messages.length || !p.messages[p.messages.length - 1].content) {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          return res.end("messages пустой: нужен хотя бы один message с content");
+        }
         const ac = new AbortController();
-        res.on("close", () => ac.abort());
+        req.on("close", () => { if (!res.writableEnded) ac.abort(); });
+        res.on("close", () => { if (!res.writableEnded) ac.abort(); });
 
         if (p.mode === "local") {
           try {
@@ -366,5 +424,6 @@ http
         if (n.family === "IPv4" && !n.internal)
           console.log("С телефона (Wi-Fi):  http://" + n.address + ":" + PORT);
     console.log("");
+
     console.log("Окно не закрывай, пока играешь.");
   });
